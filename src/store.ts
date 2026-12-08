@@ -6,12 +6,14 @@ import { App, TFile, normalizePath } from "obsidian";
 import { Memo, MemoriaSettings, PIN_TAG, STAR_TAG } from "./types";
 import {
   parseFile,
+  parseLocalDateTime,
   renderMemo,
   fmtDate,
   fmtTime,
   fmtWeekday,
 } from "./parser";
 import { t } from "./i18n";
+import { parseTrash, removeTrashEntry, type TrashEntry } from "./trash";
 import {
   isMemoArchived,
   normalizeArchivedMemoKeys,
@@ -25,6 +27,7 @@ export class MemoStore {
   private memos: Memo[] = [];
   private listeners: Array<() => void> = [];
   private loading = false;
+  private restoringTrash = false;
   /** v1.1.15 初版：每个文件一条 Promise 链（prev.then 套 prev.then...）保证串行。
    *  v1.4.11 改版：改为 running/pending flag，避免长期频繁写入时 Promise 链无限累积
    *    造成内存泄漏 + 每次新 reloadFile 要等前面全部 N 次做完。
@@ -483,23 +486,21 @@ export class MemoStore {
    *  `<folder>/_trash.md`，作为软删除。这个 _trash.md 就是普通 md 文件，
    *  用户可以随时打开查看、手动恢复、或清空。
    */
-  async deleteMemo(memo: Memo): Promise<void> {
+  async deleteMemo(memo: Memo, useTrash = this.settings.useTrash): Promise<void> {
     const file = this.app.vault.getAbstractFileByPath(memo.file) as TFile | null;
-    if (!file) return;
+    if (!(file instanceof TFile)) throw new Error(t("error.originNotFound"));
     const wasArchived = isMemoArchived(memo, this.settings.archivedMemoKeys);
 
-    // v1.1.9: 先备份到回收站（失败不阻塞删除，只打 console）
-    if (this.settings.useTrash) {
-      try {
-        await this.appendToTrash(memo);
-      } catch (err) {
-        console.error("[Memoria] 写入回收站失败（将继续执行删除）:", err);
-      }
-    }
-
     const raw = await this.app.vault.read(file);
+    const current = parseFile(file.path, raw).find((entry) =>
+      entry.range[0] === memo.range[0] && entry.date === memo.date &&
+      entry.time === memo.time && entry.content === memo.content
+    );
+    if (!current) throw new Error(t("error.fileChanged"));
+    if (useTrash) await this.appendToTrash(current);
+
     const lines = raw.split(/\r?\n/);
-    const [s, e] = memo.range;
+    const [s, e] = current.range;
     lines.splice(s, e - s + 1);
 
     // 清理"孤儿"日期标题：若某个 `## yyyy-MM-dd ...` 下方直到下一个 ## 或 # 之前
@@ -518,7 +519,10 @@ export class MemoStore {
         cleaned.push(ln);
       }
     }
-    await this.app.vault.modify(file, cleaned.join("\n"));
+    await this.app.vault.process(file, (latest) => {
+      if (latest !== raw) throw new Error(t("error.fileChanged"));
+      return cleaned.join("\n");
+    });
     if (wasArchived) {
       this.settings.archivedMemoKeys = setMemoArchived(
         this.settings.archivedMemoKeys,
@@ -528,6 +532,70 @@ export class MemoStore {
       await this.persistArchiveSettings();
     }
     await this.reloadFile(file);
+  }
+
+  private getTrashPath(): string {
+    return `${normalizePath(this.settings.folder)}/_trash.md`;
+  }
+
+  async getTrashEntries(): Promise<TrashEntry[]> {
+    const file = this.app.vault.getAbstractFileByPath(this.getTrashPath());
+    if (!(file instanceof TFile)) return [];
+    return parseTrash(await this.app.vault.read(file)).reverse();
+  }
+
+  async restoreTrashEntry(entry: TrashEntry): Promise<boolean> {
+    if (this.restoringTrash) throw new Error(t("trash.busy"));
+    this.restoringTrash = true;
+    try {
+      const vault = this.app.vault;
+      const trash = vault.getAbstractFileByPath(this.getTrashPath());
+      if (!(trash instanceof TFile) || removeTrashEntry(await vault.read(trash), entry) === null) {
+        throw new Error(t("trash.changed"));
+      }
+
+      const when = parseLocalDateTime(entry.date, entry.time);
+      if (fmtDate(when) !== entry.date || fmtTime(when) !== entry.time) {
+        throw new Error(t("trash.invalidDate"));
+      }
+      const year = entry.date.slice(0, 4);
+      const weekday = fmtWeekday(when);
+      const original = vault.getAbstractFileByPath(entry.file);
+      const folder = normalizePath(this.settings.folder);
+      const target = original instanceof TFile && original.extension === "md" && this.isInFolder(original)
+        ? original.path
+        : `${folder}/${year}.md`;
+      const existing = vault.getAbstractFileByPath(target);
+      const insert = (raw: string) => this.insertMemoIntoYear(
+        raw, year, entry.date, weekday, entry.time, entry.content
+      );
+      let restored: TFile;
+      if (existing instanceof TFile) {
+        await vault.process(existing, insert);
+        restored = existing;
+      } else {
+        restored = await vault.create(target, insert(""));
+      }
+
+      // The original is durable now. Keep the backup if cleanup fails.
+      let removed = false;
+      try {
+        await vault.process(trash, (latest) => {
+          const next = removeTrashEntry(latest, entry);
+          if (next === null) throw new Error(t("trash.changed"));
+          return next;
+        });
+        removed = true;
+      } catch (error) {
+        console.error("[Memoria] Failed to remove restored trash entry:", error);
+      }
+      await this.reloadFile(restored).catch((error: unknown) => {
+        console.error("[Memoria] Failed to reload restored memo:", error);
+      });
+      return removed;
+    } finally {
+      this.restoringTrash = false;
+    }
   }
 
   /**
@@ -544,7 +612,7 @@ export class MemoStore {
   private async appendToTrash(memo: Memo): Promise<void> {
     const folder = normalizePath(this.settings.folder);
     await this.ensureFolder(folder);
-    const trashPath = `${folder}/_trash.md`;
+    const trashPath = this.getTrashPath();
 
     const now = new Date();
     const delStamp = `${fmtDate(now)} ${fmtTime(now)}`;
@@ -569,16 +637,12 @@ export class MemoStore {
         `> 该文件不会被 Memoria 主视图识别为普通笔记。\n`;
       await this.app.vault.create(trashPath, header + block);
     } else {
-      const old = await this.app.vault.read(existing);
       // v1.4.3: 先拼接新块，再按上限裁剪最旧的条目（FIFO 滚动）。
       //   这样 _trash.md 不会随时间无限膨胀；上限由 settings.trashMaxItems 控制，
       //   0 表示不限制。
-      const merged = old + block;
-      const trimmed = this.trimTrashToLimit(
-        merged,
-        this.settings.trashMaxItems
+      await this.app.vault.process(existing, (old) =>
+        this.trimTrashToLimit(old + block, this.settings.trashMaxItems)
       );
-      await this.app.vault.modify(existing, trimmed);
     }
   }
 

@@ -3,6 +3,7 @@
 import {
   ItemView,
   Menu,
+  Modal,
   Notice,
   WorkspaceLeaf,
   MarkdownRenderer,
@@ -11,6 +12,8 @@ import {
   TFile,
   Platform,
   debounce,
+  arrayBufferToBase64,
+  normalizePath,
 } from "obsidian";
 import {
   Memo,
@@ -48,6 +51,8 @@ import {
   WrapHandler,
 } from "./textarea-utils";
 import { filterMemosByArchive } from "./archive";
+import { FEATURED_IMAGE_THEME_IDS, IMAGE_PALETTES, IMAGE_THEME_IDS, imageRasterScale, resolveImageTheme } from "./image-themes";
+import { androidImageOpener, androidPicturesWriter, canShareImage, nativeImageSharer, saveMobileImage } from "./image-save";
 
 interface Filter {
   tag: string | null;
@@ -125,6 +130,10 @@ export class MemoriaView extends ItemView {
   /** Keep the native image picker alive while iOS hands control to Photos/Camera. */
   private imagePickerEl: HTMLInputElement | null = null;
   private listEl!: HTMLElement;
+  private trashModal: Modal | null = null;
+  private imageExportModal: Modal | null = null;
+  private collapseObserver: ResizeObserver | null = null;
+  private collapseUpdates = new WeakMap<Element, () => void>();
   private sidebarEl!: HTMLElement;
   private sidebarDragSection: SidebarSectionId | null = null;
   private searchEl!: HTMLInputElement;
@@ -297,6 +306,9 @@ export class MemoriaView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    this.trashModal?.close();
+    this.imageExportModal?.close();
+    this.collapseObserver?.disconnect();
     // 关闭视图时把尚未到 400ms 的编辑变更也落到本地草稿，避免切换工作区丢失。
     if (this.inputMode === "edit" && this.editingMemo) {
       this.persistEditDraft();
@@ -2523,6 +2535,16 @@ export class MemoriaView extends ItemView {
           for (const p of presets) {
             this.renderNavItem(content, p.key, p.icon, p.text, p.count);
           }
+          const trash = content.createEl("button", {
+            cls: "memoria-nav-item memoria-trash-nav",
+            attr: { type: "button" },
+          });
+          setIcon(trash.createSpan({ cls: "memoria-nav-icon" }), "trash-2");
+          trash.createSpan({ cls: "memoria-nav-text", text: t("trash.title") });
+          trash.addEventListener("click", () => {
+            this.toggleSidebar(false);
+            this.openTrash();
+          });
         });
       },
       search: () => {
@@ -4350,6 +4372,7 @@ export class MemoriaView extends ItemView {
     return result;
   }
   private renderList(): void {
+    this.collapseObserver?.disconnect();
     this.listEl.empty();
     this.childComponent.unload();
     this.childComponent = new Component();
@@ -4730,6 +4753,7 @@ export class MemoriaView extends ItemView {
     // 3) 渲染纯文本部分
     if (textForMd.trim()) {
       const body = card.createDiv({ cls: "memoria-card-body" });
+      const markdown = body.createDiv({ cls: "memoria-card-markdown" });
       // 预处理：给块级语法前后补空行，让 MarkdownRenderer 能正确识别
       // 代码块/表格/callout/标题/分隔线 这些不补空行的话渲染会出错
       const normalizedMd = normalizeForRender(textForMd);
@@ -4743,7 +4767,7 @@ export class MemoriaView extends ItemView {
       const cacheKey = normalizedMd;
       const cached = this.mdCache.get(cacheKey);
       if (cached !== undefined) {
-        body.appendChild(cached.cloneNode(true));
+        markdown.appendChild(cached.cloneNode(true));
         // LRU：命中后重新插入 map 末尾
         this.mdCache.delete(cacheKey);
         this.mdCache.set(cacheKey, cached);
@@ -4751,14 +4775,14 @@ export class MemoriaView extends ItemView {
         void MarkdownRenderer.render(
           this.app,
           normalizedMd,
-          body,
+          markdown,
           memo.file,
           this.childComponent
         ).then(() => {
           // render 是异步的，完成后把当前 body 里的所有子节点克隆一份存到缓存。
           // 用 DocumentFragment 承载（轻量，没有多余包装元素）。
-          const frag = activeDocument.createDocumentFragment();
-          for (const child of Array.from(body.childNodes)) {
+          const frag = markdown.ownerDocument.createDocumentFragment();
+          for (const child of Array.from(markdown.childNodes)) {
             frag.appendChild(child.cloneNode(true));
           }
           this.mdCache.set(cacheKey, frag);
@@ -4771,6 +4795,7 @@ export class MemoriaView extends ItemView {
           // MarkdownRenderer 是异步的，复选框要等节点真正生成后再绑定。
           // 否则首次渲染时 body 还是空的，待办只能视觉切换，无法写回原 Markdown。
           this.bindTaskCheckboxes(body, memo, textForMd);
+          this.applyCollapseIfNeeded(body, markdown, card);
         }).catch((err) => {
           console.error("[Memoria] Failed to render markdown:", err);
         });
@@ -4779,6 +4804,7 @@ export class MemoriaView extends ItemView {
       // MarkdownRenderer.then() 在渲染完成后绑定。
       if (cached !== undefined) {
         this.bindTaskCheckboxes(body, memo, textForMd);
+        this.applyCollapseIfNeeded(body, markdown, card);
       }
       // 给表格外层加可横向滚动容器，避免宽表格撑破卡片
       this.wrapWideTables(body);
@@ -4820,13 +4846,6 @@ export class MemoriaView extends ItemView {
       }
     }
 
-    // v1.3.0 → v1.3.6: 长笔记折叠
-    //   改到最后调用 —— 这样按钮能放到 card 的最后一个元素（tagRow 或 imgGrid）里做水平对齐，
-    //   不会因为"body 后面还有图片/标签"而错位。
-    if (textForMd.trim()) {
-      const body = card.querySelector<HTMLElement>(".memoria-card-body");
-      if (body) this.applyCollapseIfNeeded(body, card);
-    }
   }
 
   /**
@@ -4916,6 +4935,8 @@ export class MemoriaView extends ItemView {
               this.filter.preset === "todo" &&
               !memo.hasOpenTask
             ) {
+              const markdown = card?.querySelector(".memoria-card-markdown");
+              if (markdown) this.collapseObserver?.unobserve(markdown);
               card?.remove();
               const metaLeft = this.listEl.querySelector<HTMLElement>(
                 ".memoria-list-meta-left"
@@ -5231,6 +5252,7 @@ export class MemoriaView extends ItemView {
       .forEach((card) => {
         card.removeClass("memoria-quote-target");
         card.removeClass("memoria-quote-full");
+        this.updateQuoteCollapse(card);
       });
     root
       .querySelectorAll<HTMLElement>("mark.memoria-quote-highlight")
@@ -5283,12 +5305,11 @@ export class MemoriaView extends ItemView {
     if (!card) return;
 
     card.addClass("memoria-quote-target");
-    const body = card.querySelector<HTMLElement>(".memoria-card-body");
-    body?.removeClass("is-collapsed");
+    this.updateQuoteCollapse(card);
     card.scrollIntoView({ block: "center", behavior: "smooth" });
 
     const renderedBody = await this.waitForQuoteBody(card);
-    if (!renderedBody || !card.isConnected) return;
+    if (!renderedBody || !card.isConnected || !card.hasClass("memoria-quote-target")) return;
 
     const bodyText = this.normalizeQuoteText(renderedBody.textContent ?? "");
     if (bodyText && this.quoteCoversWholeBody(bodyText, segments)) {
@@ -5452,91 +5473,68 @@ export class MemoriaView extends ItemView {
 
 
 
-  /**
-   * v1.3.0 → v1.3.6: 长笔记折叠
-   *
-   * 思路演进：
-   *   v1.3.0：按钮作为 body 的兄弟，全宽大横条
-   *   v1.3.4：按钮 appendChild 到 body 内部，绝对定位到 body 右下角
-   *   v1.3.6：按钮永远挂在**卡片最后一个元素**（tagRow / imgGrid / body）的末尾，
-   *           通过 `margin-left: auto` 右对齐，和该元素的最后一行水平对齐。
-   *           这样不论有没有图片/标签，按钮都在"卡片最后一行"的右边。
-   */
-  private applyCollapseIfNeeded(body: HTMLElement, card: HTMLElement): void {
-    const lineLimit = this.settings.collapseLineLimit || 0;
-    if (lineLimit <= 0) return;
+  /** Measure the unbounded Markdown even when its outer body is clipped. */
+  private applyCollapseIfNeeded(
+    body: HTMLElement,
+    markdown: HTMLElement,
+    card: HTMLElement
+  ): void {
+    const lineLimit = this.settings.collapseLineLimit;
+    const compact = this.settings.density === "compact";
+    if ((!compact && lineLimit <= 0) || !this.listEl.contains(card)) return;
 
-    // 等两帧让 markdown / 代码块 / 表格 都 layout 完
-    window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
-        const style = window.getComputedStyle(body);
-        let lineH = parseFloat(style.lineHeight);
-        if (!isFinite(lineH) || lineH <= 0) {
-          lineH = parseFloat(style.fontSize) * 1.5;
-        }
-        if (!isFinite(lineH) || lineH <= 0) lineH = 24;
+    const btn = card.ownerDocument.createElement("button");
+    btn.type = "button";
+    btn.addClass("memoria-collapse-toggle");
+    const label = btn.createSpan({ cls: "memoria-collapse-label" });
+    const icon = btn.createSpan({ cls: "memoria-collapse-icon" });
+    let manuallyExpanded = false;
 
-        const full = body.scrollHeight;
-        const thresholdPx = lineH * lineLimit;
-        if (full <= thresholdPx + 12) return;
+    const update = () => {
+      const win = body.ownerDocument.defaultView;
+      if (!win || markdown.offsetWidth === 0 || !this.listEl.contains(card)) return;
+      const style = win.getComputedStyle(body);
+      const fontSize = parseFloat(style.fontSize) || 16;
+      const lineHeight = parseFloat(style.lineHeight) || fontSize * 1.5;
+      const lineThreshold = lineLimit > 0 ? lineHeight * lineLimit : Infinity;
+      const threshold = compact ? Math.min(lineThreshold, fontSize * 6) : lineThreshold;
+      const overflows = markdown.scrollHeight > threshold + 1;
+      const expanded = manuallyExpanded || card.hasClass("memoria-quote-target");
+      body.toggleClass("is-collapsed", overflows && !expanded);
 
-        // 触发折叠
-        body.addClass("is-collapsed");
-        body.style.setProperty("--memoria-collapse-max", `${thresholdPx}px`);
+      if (!overflows) {
+        btn.remove();
+        return;
+      }
+      body.style.setProperty("--memoria-collapse-max", `${threshold}px`);
+      btn.setAttribute("aria-expanded", String(expanded));
+      label.setText(t(expanded ? "card.collapseFold" : "card.collapseFull"));
+      setIcon(icon, expanded ? "chevron-up" : "chevron-down");
+      if (!btn.parentElement) {
+        (card.querySelector(".memoria-card-tags") ?? card).appendChild(btn);
+      }
+    };
 
-        // 创建按钮
-        const btn = createEl("button", {
-          cls: "memoria-collapse-toggle",
-        });
-        const label = btn.createSpan({
-          cls: "memoria-collapse-label",
-          text: t("card.collapseFull"),
-        });
-        const iconSpan = btn.createSpan({ cls: "memoria-collapse-icon" });
-        setIcon(iconSpan, "chevron-down");
-
-        // v1.3.6 定位策略：
-        //   把按钮挂在 card 的**最后一个可见元素**里，作为其最后一个 inline 子元素
-        //   margin-left: auto 让按钮在该行右侧
-        //   这样按钮永远和"卡片最后一行"视觉对齐 —— 不管那一行是标签、图片还是文字
-        // v2.1.3: imgGrid 不再作为 host 候选 —— imgGrid 自身有 max-width: 380px
-        //   （单图甚至 260px），按钮挂进去 grid-column: 1/-1 + justify-self: end
-        //   只能贴 imgGrid 的右边缘，离卡片右边缘有 ~600px 距离，看起来像"全文"
-        //   按钮浮在卡片中部偏左。改为：无 tagRow 时直接挂 card（不是 body 也不
-        //   是 imgGrid），让按钮跟卡片同宽，再用 block 级 margin-left: auto 贴右。
-        const placeBtn = () => {
-          const tagRow = card.querySelector(
-            ".memoria-card-tags"
-          );
-          if (tagRow) {
-            // 标签行：appendChild 让按钮成为标签的最后一个 flex 子元素
-            // CSS .memoria-collapse-toggle { margin-left: auto } 推到行尾右对齐
-            tagRow.appendChild(btn);
-          } else {
-            // 无标签时，直接挂卡片末尾（imgGrid 之后），跟卡片同宽 → block 级右对齐
-            // CSS .memoria-card > .memoria-collapse-toggle 处理这种情况
-            card.appendChild(btn);
-          }
-        };
-        placeBtn();
-
-        let expanded = false;
-        btn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          expanded = !expanded;
-          if (expanded) {
-            body.removeClass("is-collapsed");
-            setIcon(iconSpan, "chevron-up");
-            label.setText(t("card.collapseFold"));
-          } else {
-            body.addClass("is-collapsed");
-            setIcon(iconSpan, "chevron-down");
-            label.setText(t("card.collapseFull"));
-            card.scrollIntoView({ block: "nearest", behavior: "smooth" });
-          }
-        });
-      });
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      manuallyExpanded = btn.getAttribute("aria-expanded") !== "true";
+      if (!manuallyExpanded && card.hasClass("memoria-quote-target")) {
+        this.clearQuoteTarget();
+      }
+      update();
+      if (!manuallyExpanded) card.scrollIntoView({ block: "nearest", behavior: "smooth" });
     });
+
+    this.collapseObserver ??= new ResizeObserver((entries) => {
+      for (const entry of entries) this.collapseUpdates.get(entry.target)?.();
+    });
+    this.collapseUpdates.set(markdown, update);
+    this.collapseObserver.observe(markdown);
+  }
+
+  private updateQuoteCollapse(card: HTMLElement): void {
+    const markdown = card.querySelector(".memoria-card-markdown");
+    if (markdown) this.collapseUpdates.get(markdown)?.();
   }
 
   private stripTags(content: string): { text: string; tags: string[] } {
@@ -5559,6 +5557,81 @@ export class MemoriaView extends ItemView {
         .trim(),
       tags,
     };
+  }
+
+  private openTrash(): void {
+    this.trashModal?.close();
+    const modal = new Modal(this.app);
+    this.trashModal = modal;
+    modal.setTitle(t("trash.title"));
+    modal.contentEl.addClass("memoria-trash-content");
+    modal.onClose = () => {
+      this.trashModal = null;
+      modal.contentEl.empty();
+    };
+    modal.open();
+
+    const status = modal.contentEl.createDiv({ attr: { role: "status" } });
+    const list = modal.contentEl.createDiv();
+    const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
+    const refresh = async (): Promise<void> => {
+      try {
+        const entries = await this.store.getTrashEntries();
+        if (this.trashModal !== modal) return;
+        list.empty();
+        if (!entries.length) list.createDiv({ text: t("trash.empty") });
+
+        for (const entry of entries) {
+          const row = list.createDiv({ cls: "memoria-trash-entry" });
+          const head = row.createDiv({ cls: "memoria-trash-entry-head" });
+          const timestamp = `${entry.date} ${entry.time}`;
+          const deletedLabel = t("trash.deletedAt", { date: entry.deletedAt });
+          head.createSpan({
+            text: timestamp,
+            attr: { title: deletedLabel },
+          });
+          const preview = entry.content.split("\n").find((line) => line.trim())?.trim() || t("list.noText");
+          const restore = head.createEl("button", {
+            text: t("trash.restore"),
+            attr: {
+              type: "button",
+              "aria-label": `${t("trash.restore")} ${timestamp} ${preview.slice(0, 100)}`,
+              title: deletedLabel,
+            },
+          });
+          const details = row.createEl("details");
+          details.createEl("summary", { text: preview });
+          details.createDiv({ cls: "memoria-trash-body", text: entry.content });
+
+          restore.addEventListener("click", () => {
+            void (async () => {
+              status.empty();
+              const buttons = list.querySelectorAll<HTMLButtonElement>("button");
+              buttons.forEach((button) => { button.disabled = true; });
+              try {
+                const removed = await this.store.restoreTrashEntry(entry);
+                if (this.trashModal !== modal) return;
+                if (removed) {
+                  new Notice(t("trash.restored"));
+                  await refresh();
+                  list.querySelector<HTMLButtonElement>("button")?.focus();
+                } else {
+                  restore.remove();
+                  status.setText(t("trash.keptBackup"));
+                }
+              } catch (error) {
+                status.setText(t("trash.restoreFailed", { msg: errorMessage(error) }));
+              } finally {
+                buttons.forEach((button) => { button.disabled = false; });
+              }
+            })();
+          });
+        }
+      } catch (error) {
+        status.setText(t("trash.readFailed", { msg: errorMessage(error) }));
+      }
+    };
+    void refresh();
   }
 
   private showMemoMenu(evt: MouseEvent, memo: Memo): void {
@@ -5627,19 +5700,11 @@ export class MemoriaView extends ItemView {
           new Notice(t("notice.copied"));
         })
     );
-    // v1.1.19: 保存为图片（轻量版 —— SVG foreignObject + canvas，零依赖 ~3KB）
     menu.addItem((item) =>
       item
         .setTitle(t("card.exportImage"))
         .setIcon("image-down")
-        .onClick(async () => {
-          try {
-            await this.exportMemoAsPng(memo);
-          } catch (err) {
-            console.error("[Memoria] 导出图片失败:", err);
-            new Notice(t("notice.exportFailed", { msg: (err as Error).message }));
-          }
-        })
+        .onClick(() => this.openImageExport(memo))
     );
     menu.addSeparator();
     menu.addItem((item) =>
@@ -5650,12 +5715,18 @@ export class MemoriaView extends ItemView {
           // 使用自定义确认浮层（替代浏览器原生 confirm()）
           // 原因：原生 confirm() 是 modal blocking 弹窗，关闭后会把焦点还给
           //       activeDocument.body，导致输入框 textarea 需要再点击一次才能获得光标。
-          const ok = await this.confirmAsync(t("notice.confirmDelete"));
+          const useTrash = this.settings.useTrash;
+          const ok = await this.confirmAsync(t(useTrash ? "notice.confirmDelete" : "notice.confirmPermanentDelete"));
           if (!ok) return;
-          await this.store.deleteMemo(memo);
+          try {
+            await this.store.deleteMemo(memo, useTrash);
+          } catch (error) {
+            new Notice(t("notice.deleteFailed", { msg: error instanceof Error ? error.message : String(error) }));
+            return;
+          }
           // v1.1.9: 回收站提示（只在开启时）
           new Notice(
-            this.settings.useTrash
+            useTrash
               ? t("notice.deletedTrash")
               : t("notice.deleted")
           );
@@ -5827,123 +5898,202 @@ export class MemoriaView extends ItemView {
     new Notice(t("notice.quoted"));
   }
 
-  /**
-   * v1.2.2 重写：保存 memo 为 PNG 图片（纯 SVG <text>，彻底根治 tainted canvas）
-   * v1.2.3: 主题色板 + 粗虚线分割 + 羽毛笔 SVG 图标
-   */
-  private async exportMemoAsPng(memo: Memo): Promise<void> {
+  private openImageExport(memo: Memo): void {
+    this.imageExportModal?.close();
+    const modal = new Modal(this.app);
+    this.imageExportModal = modal;
+    modal.setTitle(t("card.exportImage"));
+    modal.modalEl.addClass("memoria-image-export-modal");
+    const doc = modal.contentEl.ownerDocument;
+    const owner = doc.defaultView ?? window;
+    const mobile = Platform.isMobile;
+    const android = Platform.isAndroidApp;
+    const savePictures = android ? androidPicturesWriter(owner, arrayBufferToBase64) : undefined;
+    const nativeShare = mobile ? nativeImageSharer(owner, arrayBufferToBase64) : undefined;
+    const openAndroidImage = android ? androidImageOpener(this.app.vault.adapter) : undefined;
+    const isDark = doc.body.hasClass("theme-dark") || doc.documentElement.hasClass("theme-dark");
+
+    const toolbar = modal.contentEl.createDiv({ cls: "memoria-image-export-toolbar" });
+    const label = toolbar.createEl("label", { text: t("imageExport.theme") });
+    const select = label.createEl("select", { cls: "dropdown" });
+    const addThemeOption = (parent: HTMLElement, id: string) => {
+      parent.createEl("option", { value: id, text: t(`settings.exportTheme.${id}`) });
+    };
+    addThemeOption(select, "auto");
+    const featured = select.createEl("optgroup", { attr: { label: t("imageExport.featuredThemes") } });
+    const classic = select.createEl("optgroup", { attr: { label: t("imageExport.classicThemes") } });
+    for (const id of IMAGE_THEME_IDS) {
+      addThemeOption(FEATURED_IMAGE_THEME_IDS.some((theme) => theme === id) ? featured : classic, id);
+    }
+    addThemeOption(select, "random");
+    select.value = this.settings.exportTheme;
+    if (!select.value) select.value = "auto";
+
+    const preview = modal.contentEl.createDiv({ cls: "memoria-image-export-preview" });
+    const image = preview.createEl("img", { attr: { alt: t("imageExport.preview"), hidden: "" } });
+    const status = modal.contentEl.createDiv({ cls: "memoria-image-export-status", attr: { role: "status" } });
+    const footer = modal.contentEl.createDiv({ cls: "memoria-image-export-actions" });
+    const openSaved = footer.createEl("button", { text: t("imageExport.openSaved"), attr: { type: "button", hidden: "" } });
+    const save = footer.createEl("button", { cls: "mod-cta", attr: { type: "button" } });
+
+    let selection = 0;
+    let file: File | null = null;
+    let previewUrl: string | null = null;
+    let savedPath: string | null = null;
+    let saving = false;
+    const open = () => this.imageExportModal === modal;
+    const clearPreview = () => {
+      image.removeAttribute("src");
+      image.hidden = true;
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      previewUrl = null;
+    };
+    const canShare = (current: File) => canShareImage(owner.navigator, current);
+    const showShare = (current: File) => mobile && !savePictures && (canShare(current) || !!nativeShare);
+    const syncButtons = () => {
+      save.textContent = saving ? t("input.saving") : file && showShare(file)
+        ? t("imageExport.systemSave")
+        : t(file?.type === "image/svg+xml" ? "imageExport.saveSvg" : "imageExport.savePng");
+      save.disabled = saving || !file;
+      select.disabled = saving;
+      openSaved.hidden = savedPath === null;
+      openSaved.disabled = saving;
+      openSaved.textContent = file && canShare(file) ? t("imageExport.systemSave") : t("imageExport.openSaved");
+    };
+    const render = async (): Promise<void> => {
+      const revision = ++selection;
+      file = null;
+      savedPath = null;
+      syncButtons();
+      status.setText(t("imageExport.preparing"));
+      try {
+        const theme = resolveImageTheme(select.value, isDark);
+        const rendered = this.renderMemoImage(memo, theme);
+        const stamp = `${memo.date}-${memo.time.replace(":", "")}`;
+        const suffix = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+        const name = `memoria-${stamp}-${theme}-${suffix}`;
+        let blob: Blob;
+        let extension = "png";
+        try {
+          blob = await this.svgToPngBlob(rendered.svg, rendered.width, rendered.height, doc);
+        } catch (error) {
+          if (mobile) throw error;
+          blob = new Blob([rendered.svg], { type: "image/svg+xml" });
+          extension = "svg";
+        }
+        if (!open() || revision !== selection) return;
+        clearPreview();
+        file = new File([blob], `${name}.${extension}`, { type: blob.type });
+        previewUrl = URL.createObjectURL(file);
+        image.src = previewUrl;
+        image.hidden = false;
+        status.setText(extension === "svg" ? t("imageExport.svgFallback") : "");
+      } catch (error) {
+        if (!open() || revision !== selection) return;
+        clearPreview();
+        status.setText(t("imageExport.renderError"));
+        console.error("[Memoria] Image preview failed:", error);
+      }
+      syncButtons();
+    };
+
+    const saveToVault = async (current: File): Promise<string> => {
+      const folder = normalizePath(`${this.settings.folder}/exports`);
+      const vault = this.app.vault;
+      if (!vault.getAbstractFileByPath(folder)) {
+        await vault.createFolder(folder).catch((error: unknown) => {
+          if (!vault.getAbstractFileByPath(folder)) throw error;
+        });
+      }
+      return (await vault.createBinary(`${folder}/${current.name}`, await current.arrayBuffer())).path;
+    };
+
+    save.addEventListener("click", () => {
+      if (!file || saving) return;
+      const current = file;
+      const chosenTheme = select.value;
+      const share = canShare(current) ? (png: File) => owner.navigator.share({ files: [png] }) : nativeShare;
+      saving = true;
+      status.empty();
+      syncButtons();
+
+      void (async () => {
+        try {
+          if (mobile) {
+            const result = savedPath ? { kind: "vault" as const, path: savedPath } : await saveMobileImage(current, android, {
+              savePictures,
+              share,
+              saveVault: saveToVault,
+            });
+            if (result.kind === "canceled") return;
+            if (result.kind === "vault") savedPath = result.path;
+            if (open()) status.setText(
+              result.kind === "pictures" ? t("imageExport.savedPictures", { path: result.path })
+                : result.kind === "vault" ? t("imageExport.savedVault", { path: result.path })
+                : t("imageExport.shared")
+            );
+          } else {
+            this.downloadBlob(current, current.name, doc);
+            status.setText(t("imageExport.downloaded"));
+          }
+          if (this.settings.exportTheme !== chosenTheme) {
+            this.settings.exportTheme = chosenTheme;
+            await this.plugin.saveSettings().catch((error: unknown) => {
+              console.error("[Memoria] Failed to save the export theme:", error);
+              new Notice(t("imageExport.themeNotSaved"));
+            });
+          }
+        } catch (error) {
+          if (open()) status.setText(t("notice.exportFailed", { msg: error instanceof Error ? error.message : String(error) }));
+        } finally {
+          saving = false;
+          if (open()) syncButtons();
+        }
+      })();
+    });
+    openSaved.addEventListener("click", () => {
+      const path = savedPath;
+      const current = file;
+      if (!path || !current || saving) return;
+      void (async () => {
+        try {
+          if (canShare(current)) {
+            await owner.navigator.share({ files: [current] });
+            if (open()) status.setText(t("imageExport.shared"));
+            return;
+          }
+          if (openAndroidImage) {
+            await openAndroidImage(path);
+            return;
+          }
+        } catch (error) {
+          if (error instanceof Error && error.name === "AbortError") return;
+          // Open the saved image inside Obsidian when the Android chooser is unavailable.
+        }
+        const saved = this.app.vault.getAbstractFileByPath(path);
+        if (!(saved instanceof TFile)) return;
+        modal.close();
+        await this.app.workspace.getLeaf("tab").openFile(saved);
+      })().catch((error: unknown) => new Notice(t("notice.exportFailed", { msg: String(error) })));
+    });
+
+    select.addEventListener("change", () => { void render(); });
+    modal.onClose = () => {
+      if (open()) this.imageExportModal = null;
+      clearPreview();
+      modal.contentEl.empty();
+    };
+    modal.open();
+    void render();
+  }
+
+  private renderMemoImage(memo: Memo, themeId: string): { svg: string; width: number; height: number } {
     const WIDTH = 640;
     const PAD_X = 48;
-    const PAD_TOP = 56;
+    const poster = FEATURED_IMAGE_THEME_IDS.some((theme) => theme === themeId);
+    const PAD_TOP = poster ? 44 : 56;
     const PAD_BOTTOM = 40;
-
-    const isDark =
-      activeDocument.body.hasClass("theme-dark") ||
-      activeDocument.documentElement.hasClass("theme-dark");
-
-    // ========== 主题色板（v1.2.3） ==========
-    type Palette = {
-      bg: string;
-      fg: string;
-      muted: string;
-      accent1: string;
-      accent2: string;
-      tagBg: string;
-      tagFg: string;
-      border: string;
-    };
-    const palettes: Record<string, Palette> = {
-      paper: {
-        bg: "#fdfdfd",
-        fg: "#1a1a1c",
-        muted: "#8a8a8e",
-        accent1: "#7c3aed",
-        accent2: "#3b82f6",
-        tagBg: "rgba(124,58,237,0.08)",
-        tagFg: "#6d28d9",
-        border: "#c8c8cc",
-      },
-      kraft: {
-        bg: "#f5ebd8",
-        fg: "#3d2f1e",
-        muted: "#8a6f4a",
-        accent1: "#b45309",
-        accent2: "#d97706",
-        tagBg: "rgba(180,83,9,0.12)",
-        tagFg: "#92400e",
-        border: "#c8a876",
-      },
-      mint: {
-        bg: "#e8f5ec",
-        fg: "#1a3a28",
-        muted: "#5a8368",
-        accent1: "#059669",
-        accent2: "#10b981",
-        tagBg: "rgba(5,150,105,0.12)",
-        tagFg: "#047857",
-        border: "#95c8a5",
-      },
-      peach: {
-        bg: "#fde8e1",
-        fg: "#3d1f18",
-        muted: "#a77363",
-        accent1: "#ea580c",
-        accent2: "#f97316",
-        tagBg: "rgba(234,88,12,0.12)",
-        tagFg: "#c2410c",
-        border: "#ecab93",
-      },
-      sky: {
-        bg: "#e0f2fe",
-        fg: "#0c2a3e",
-        muted: "#5a7a95",
-        accent1: "#0284c7",
-        accent2: "#0ea5e9",
-        tagBg: "rgba(2,132,199,0.12)",
-        tagFg: "#0369a1",
-        border: "#84bcd8",
-      },
-      lavender: {
-        bg: "#eee7fa",
-        fg: "#2a1a3e",
-        muted: "#7a6a95",
-        accent1: "#7c3aed",
-        accent2: "#a78bfa",
-        tagBg: "rgba(124,58,237,0.12)",
-        tagFg: "#6d28d9",
-        border: "#bba9de",
-      },
-      midnight: {
-        bg: "#1a2238",
-        fg: "#e8e8ea",
-        muted: "#8a95b0",
-        accent1: "#60a5fa",
-        accent2: "#a78bfa",
-        tagBg: "rgba(167,139,250,0.18)",
-        tagFg: "#c4b5fd",
-        border: "#3a4568",
-      },
-      charcoal: {
-        bg: "#1a1b1e",
-        fg: "#e8e8ea",
-        muted: "#8a8a90",
-        accent1: "#a78bfa",
-        accent2: "#60a5fa",
-        tagBg: "rgba(167,139,250,0.14)",
-        tagFg: "#c4b5fd",
-        border: "#3a3a40",
-      },
-    };
-
-    // 解析当前使用的主题（auto / random / 具体id）
-    let themeId = this.settings.exportTheme || "auto";
-    if (themeId === "auto") {
-      themeId = isDark ? "charcoal" : "paper";
-    } else if (themeId === "random") {
-      const keys = Object.keys(palettes);
-      themeId = keys[Math.floor(Math.random() * keys.length)];
-    }
-    const P = palettes[themeId] || palettes.paper;
+    const P = IMAGE_PALETTES[themeId] ?? IMAGE_PALETTES.paper;
     const bg = P.bg;
     const fg = P.fg;
     const muted = P.muted;
@@ -5971,20 +6121,22 @@ export class MemoriaView extends ItemView {
         .replace(/'/g, "&apos;");
 
     // ========== 正文按宽度换行 ==========
-    const FONT_SIZE = 16;
-    const LINE_HEIGHT = 28; // 1.75x
+    const FONT_SIZE = poster ? 20 : 16;
+    const LINE_HEIGHT = poster ? 33 : 28;
     const textWidth = WIDTH - PAD_X * 2;
 
     // 估算每个字符的宽度（px）：CJK 全角约 1em，ASCII 约 0.55em
     const charWidth = (ch: string, scale: number = 1): number => {
-      const code = ch.charCodeAt(0);
+      const code = ch.codePointAt(0) ?? 0;
       // CJK 统一汉字 + 日文假名 + 韩文 + 全角标点
       if (
         (code >= 0x4e00 && code <= 0x9fff) ||
         (code >= 0x3400 && code <= 0x4dbf) ||
         (code >= 0x3040 && code <= 0x30ff) ||
         (code >= 0xac00 && code <= 0xd7af) ||
-        (code >= 0xff00 && code <= 0xffef)
+        (code >= 0xff00 && code <= 0xffef) ||
+        (code >= 0x1f300 && code <= 0x1faff) ||
+        (code >= 0x20000 && code <= 0x323af)
       ) {
         return FONT_SIZE * scale;
       }
@@ -6168,7 +6320,7 @@ export class MemoriaView extends ItemView {
         if (m) {
           const level = m[1].length;
           // 逐级递减：H1 22 → H2 19 → H3 17 → H4 16 → H5 15 → H6 14
-          const sizes = [0, 22, 19, 17, 16, 15, 14];
+          const sizes = poster ? [0, 32, 26, 23, 21, 20, 19] : [0, 22, 19, 17, 16, 15, 14];
           const kindMap: Record<number, BlockKind> = {
             1: "h1",
             2: "h2",
@@ -6657,6 +6809,10 @@ export class MemoriaView extends ItemView {
     // SVG font-family 串：优先系统中文字体
     const fontFamily =
       "-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei','微软雅黑',sans-serif";
+    const header = this.renderImageThemeHeader(themeId, WIDTH, HEIGHT, PAD_X, quoteY);
+    const dividerDash = themeId === "colorprint" ? "" : ' stroke-dasharray="5 4"';
+    const dateFont = themeId === "editorial" ? ' font-family="Georgia,serif"'
+      : themeId === "darkroom" || themeId === "blueprint" ? ' font-family="monospace"' : "";
 
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}" font-family="${fontFamily}">
   <defs>
@@ -6669,11 +6825,8 @@ export class MemoriaView extends ItemView {
   <!-- 背景 -->
   <rect width="100%" height="100%" fill="${bg}"/>
 
-  <!-- 顶部左上角渐变装饰条 -->
-  <rect x="${PAD_X}" y="0" width="${topBarW}" height="${topBarH}" fill="url(#topBar)"/>
-
-  <!-- 装饰引号 -->
-  <text x="${quoteX}" y="${quoteY}" font-size="54" font-family="Georgia,'Times New Roman',serif" fill="${accent1}" opacity="0.25" font-weight="700">&#8220;</text>
+  ${header || `<rect x="${PAD_X}" y="0" width="${topBarW}" height="${topBarH}" fill="url(#topBar)"/>
+  <text x="${quoteX}" y="${quoteY}" font-size="54" font-family="Georgia,'Times New Roman',serif" fill="${accent1}" opacity="0.25" font-weight="700">&#8220;</text>`}
 
   <!-- 正文（v1.2.5: markdown 渲染，bodySvgParts 已经是完整的 text/rect/line 元素） -->
   ${textLines}
@@ -6681,41 +6834,59 @@ export class MemoriaView extends ItemView {
   ${tagsSvg ? `<!-- 标签胶囊 -->\n  ${tagsSvg}` : ""}
 
   <!-- 分割线（v1.2.5: 细一档的虚线，纸卡折痕感） -->
-  <line x1="${PAD_X}" y1="${lineY}" x2="${WIDTH - PAD_X}" y2="${lineY}" stroke="${borderClr}" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="5 4"/>
+  <line x1="${PAD_X}" y1="${lineY}" x2="${WIDTH - PAD_X}" y2="${lineY}" stroke="${borderClr}" stroke-width="1.4"${dividerDash}/>
 
   <!-- 日期 -->
-  <text x="${PAD_X}" y="${dateY}" font-size="18" fill="${fg}" font-weight="600" letter-spacing="1">${esc(
+  <text x="${PAD_X}" y="${dateY}" font-size="18" fill="${fg}" font-weight="600" letter-spacing="1"${dateFont}>${esc(
       dateStr
     )}</text>
   <text x="${PAD_X}" y="${timeY}" font-size="13" fill="${muted}">${esc(
       memo.time
     )}</text>
 
-  <!-- 右下角：羽毛笔 SVG 图标 + MEMORIA 水印（v1.2.5: 更贴近 MEMORIA） -->
-  <!-- MEMORIA 实测 12px 粗体+字距2，约 72px 宽；图标 17.5 + 间距 4 ≈ 94 -->
-  <g transform="translate(${WIDTH - PAD_X - 94}, ${timeY - 16}) scale(1.3)" fill="${muted}" opacity="0.85">
-    <!-- 羽毛笔：主杆 + 羽片 + 笔尖，纯 path，100% 跨平台 -->
+  ${poster ? "" : `<g transform="translate(${WIDTH - PAD_X - 94}, ${timeY - 16}) scale(1.3)" fill="${muted}" opacity="0.85">
     <path d="M13.5 0.5 C11 2.5, 8 5, 5.5 8 C3.5 10.5, 2 12.5, 1.2 14 L3 14.5 L13.5 4 Z M5 6.5 L3.5 9 L5.5 9.2 Z M8 3.5 L6.5 6 L8.5 6.2 Z M10.5 1.2 L9 3.6 L11 3.8 Z M1 14.2 L0 15.5 L1 15.5 Z"/>
   </g>
-  <text x="${WIDTH - PAD_X}" y="${timeY}" font-size="12" fill="${muted}" text-anchor="end" letter-spacing="2" font-weight="600">MEMORIA</text>
+  <text x="${WIDTH - PAD_X}" y="${timeY}" font-size="12" fill="${muted}" text-anchor="end" letter-spacing="2" font-weight="600">MEMORIA</text>`}
 </svg>`;
 
-    const baseName = `memoria-${memo.date}-${memo.time.replace(":", "")}`;
+    return { svg, width: WIDTH, height: HEIGHT };
+  }
 
-    // 尝试 PNG（纯 SVG，这次不会 taint）
-    try {
-      const pngBlob = await this.svgToPngBlob(svg, WIDTH, HEIGHT, 2);
-      this.downloadBlob(pngBlob, `${baseName}.png`);
-      new Notice(`✓ 已保存 ${baseName}.png`);
-      return;
-    } catch (err) {
-      console.warn("[Memoria] PNG 导出失败，降级为 SVG：", err);
+  private renderImageThemeHeader(theme: string, width: number, height: number, inset: number, baseline: number): string {
+    const { accent1, border } = IMAGE_PALETTES[theme];
+    const right = width - inset;
+    switch (theme) {
+      case "editorial":
+        return `<rect x="18" y="18" width="${width - 36}" height="${height - 36}" fill="none" stroke="${border}"/>
+          <path d="M30 18V${height - 18} M${width - 30} 18V${height - 18}" stroke="${border}" stroke-dasharray="2 5" opacity=".65"/>
+          <path d="M${inset} ${baseline + 8}H${right}" stroke="${border}"/>
+          <text x="${inset}" y="${baseline - 1}" font-family="Georgia,serif" font-size="25" font-style="italic" fill="${accent1}">Memoria</text>
+          <circle cx="${right - 5}" cy="${baseline - 9}" r="4" fill="${accent1}"/>`;
+      case "blueprint":
+        return `<defs><pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" fill="none" stroke="${border}" stroke-opacity=".23"/></pattern></defs>
+          <rect width="100%" height="100%" fill="url(#grid)"/>
+          <path d="M${inset} ${baseline + 8}H${right}" stroke="${border}" opacity=".75"/>
+          <text x="${inset}" y="${baseline - 1}" font-family="Georgia,serif" font-size="26" font-style="italic" fill="${IMAGE_PALETTES.blueprint.fg}">Memoria</text>
+          <path d="M${right - 10} ${baseline - 21}h5v5h5v5h-5v5h-5v-5h-5v-5h5z" fill="${accent1}"/>`;
+      case "darkroom":
+        return `<rect x="20" y="20" width="${width - 40}" height="${height - 40}" fill="none" stroke="${border}"/>
+          <path d="M${inset} ${baseline - 12}l6 5-6 5m12 0h8" fill="none" stroke="${accent1}" stroke-width="2"/>
+          <text x="${inset + 30}" y="${baseline - 2}" font-family="monospace" font-size="15" letter-spacing="2" fill="${accent1}">MEMORIA</text>
+          <path d="M${inset} ${baseline + 8}H${right} M${right - 16} ${baseline - 2}v-12h16" fill="none" stroke="${border}"/>`;
+      case "colorprint":
+        return `<defs><pattern id="paper-grain" width="9" height="11" patternUnits="userSpaceOnUse"><path d="M1 3h1M6 8h1M4 10h1" stroke="${border}" stroke-opacity=".22"/></pattern></defs>
+          <rect width="100%" height="100%" fill="url(#paper-grain)"/>
+          <path d="M${inset} ${baseline + 9}H${right}" stroke="${border}"/>
+          <text x="${inset}" y="${baseline - 1}" font-size="22" font-weight="750" fill="${IMAGE_PALETTES.colorprint.fg}">Memoria</text>
+          <g transform="translate(${right - 104}, ${baseline - 30})">
+            <rect x="0" y="4" width="63" height="20" rx="10" fill="#7e9fca" opacity=".83"/>
+            <rect x="20" y="9" width="65" height="20" rx="10" fill="#d28651" opacity=".82"/>
+            <rect x="41" y="14" width="62" height="20" rx="10" fill="#b27eac" opacity=".80"/>
+          </g>`;
+      default:
+        return "";
     }
-
-    // 万一仍然失败，降级保存 SVG
-    const svgBlob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
-    this.downloadBlob(svgBlob, `${baseName}.svg`);
-    new Notice(`✓ 已保存 ${baseName}.svg（PNG 导出被拦截，已降级）`);
   }
 
   /** SVG 字符串 → PNG Blob（可能因 tainted canvas 抛错） */
@@ -6723,26 +6894,26 @@ export class MemoriaView extends ItemView {
     svg: string,
     width: number,
     height: number,
-    scale: number
+    doc: Document
   ): Promise<Blob> {
     const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     try {
-      const img = new Image();
+      const img = doc.createElement("img");
       img.width = width;
       img.height = height;
       await new Promise<void>((resolve, reject) => {
         img.onload = () => resolve();
-        img.onerror = () => reject(new Error("SVG 渲染失败"));
+        img.onerror = () => reject(new Error(t("imageExport.renderError")));
         img.src = url;
       });
-      const canvas = activeDocument.createElement("canvas");
-      canvas.width = width * scale;
-      canvas.height = height * scale;
+      const scale = imageRasterScale(width, height);
+      const canvas = doc.createElement("canvas");
+      canvas.width = Math.max(1, Math.floor(width * scale));
+      canvas.height = Math.max(1, Math.floor(height * scale));
       const ctx = canvas.getContext("2d");
       if (!ctx) throw new Error("canvas 不可用");
-      ctx.scale(scale, scale);
-      ctx.drawImage(img, 0, 0, width, height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       return await new Promise<Blob>((resolve, reject) => {
         canvas.toBlob((result) => {
           if (result) resolve(result);
@@ -6755,12 +6926,12 @@ export class MemoriaView extends ItemView {
   }
 
   /** 触发浏览器下载一个 Blob */
-  private downloadBlob(blob: Blob, filename: string): void {
+  private downloadBlob(blob: Blob, filename: string, doc: Document): void {
     const url = URL.createObjectURL(blob);
-    const a = activeDocument.createElement("a");
+    const a = doc.createElement("a");
     a.href = url;
     a.download = filename;
-    activeDocument.body.appendChild(a);
+    doc.body.appendChild(a);
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);

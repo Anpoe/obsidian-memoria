@@ -3,6 +3,7 @@
 import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type MemoriaPlugin from "./main";
 import { t } from "./i18n";
+import { IMAGE_THEME_IDS } from "./image-themes";
 
 export class MemoriaSettingTab extends PluginSettingTab {
   constructor(app: App, private plugin: MemoriaPlugin) {
@@ -110,13 +111,15 @@ export class MemoriaSettingTab extends PluginSettingTab {
     // v1.1.9: 删除笔记时保留到回收站
     new Setting(containerEl)
       .setName(t("settings.useTrash.name"))
-      .setDesc(t("settings.useTrash.desc"))
-      .addToggle((tg) =>
-        tg.setValue(this.plugin.settings.useTrash).onChange(async (v) => {
+      .addToggle((tg) => {
+        const label = t("settings.useTrash.name");
+        const description = t("settings.useTrash.desc");
+        tg.toggleEl.setAttribute("aria-label", `${label}。${description}`);
+        tg.setTooltip(description).setValue(this.plugin.settings.useTrash).onChange(async (v) => {
           this.plugin.settings.useTrash = v;
           await this.plugin.saveSettings();
-        })
-      );
+        });
+      });
 
     // v1.4.3: 回收站最大条数（FIFO 滚动，超出后丢弃最旧的）
     new Setting(containerEl)
@@ -142,27 +145,19 @@ export class MemoriaSettingTab extends PluginSettingTab {
     // v1.2.3: 导出图片的背景主题
     new Setting(containerEl)
       .setName(t("settings.exportTheme.name"))
-      .setDesc(t("settings.exportTheme.desc"))
-      .addDropdown((d) =>
-        d
-          .addOptions({
-            auto: t("settings.exportTheme.auto"),
-            random: t("settings.exportTheme.random"),
-            paper: t("settings.exportTheme.paper"),
-            kraft: t("settings.exportTheme.kraft"),
-            mint: t("settings.exportTheme.mint"),
-            peach: t("settings.exportTheme.peach"),
-            sky: t("settings.exportTheme.sky"),
-            lavender: t("settings.exportTheme.lavender"),
-            midnight: t("settings.exportTheme.midnight"),
-            charcoal: t("settings.exportTheme.charcoal"),
-          })
+      .addDropdown((d) => {
+        const description = t("settings.exportTheme.desc");
+        d.selectEl.setAttribute("title", description);
+        d.selectEl.setAttribute("aria-label", `${t("settings.exportTheme.name")} ${description}`);
+        d.addOptions(Object.fromEntries(
+          ["auto", ...IMAGE_THEME_IDS, "random"].map((id) => [id, t(`settings.exportTheme.${id}`)])
+        ))
           .setValue(this.plugin.settings.exportTheme)
           .onChange(async (v) => {
             this.plugin.settings.exportTheme = v;
             await this.plugin.saveSettings();
-          })
-      );
+          });
+      });
 
     // v1.3.0: 长笔记自动折叠
     new Setting(containerEl)
