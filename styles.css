@@ -352,16 +352,6 @@
   background: var(--background-modifier-hover);
   color: var(--text-normal);
 }
-.memoria-root button.memoria-trash-nav {
-  width: calc(100% - 4px);
-  height: auto;
-  justify-content: flex-start;
-  background: transparent;
-  box-shadow: none;
-}
-.memoria-root button.memoria-trash-nav:hover {
-  background: var(--background-modifier-hover);
-}
 .memoria-trash-content {
   overflow-y: auto;
   max-height: 65vh;

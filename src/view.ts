@@ -52,6 +52,7 @@ import {
 } from "./textarea-utils";
 import { filterMemosByArchive } from "./archive";
 import { FEATURED_IMAGE_THEME_IDS, IMAGE_PALETTES, IMAGE_THEME_IDS, imageRasterScale, resolveImageTheme } from "./image-themes";
+import { wrapImageSpans } from "./image-wrap";
 import { androidImageOpener, androidPicturesWriter, canShareImage, nativeImageSharer, saveMobileImage } from "./image-save";
 
 interface Filter {
@@ -2535,13 +2536,7 @@ export class MemoriaView extends ItemView {
           for (const p of presets) {
             this.renderNavItem(content, p.key, p.icon, p.text, p.count);
           }
-          const trash = content.createEl("button", {
-            cls: "memoria-nav-item memoria-trash-nav",
-            attr: { type: "button" },
-          });
-          setIcon(trash.createSpan({ cls: "memoria-nav-icon" }), "trash-2");
-          trash.createSpan({ cls: "memoria-nav-text", text: t("trash.title") });
-          trash.addEventListener("click", () => {
+          this.renderSidebarNavRow(content, "trash-2", t("trash.title"), () => {
             this.toggleSidebar(false);
             this.openTrash();
           });
@@ -3545,16 +3540,7 @@ export class MemoriaView extends ItemView {
       // 自定义检索式以 preset=all 为底层筛选状态；不能因此把
       // “全部笔记”和自定义检索式同时高亮。
       !this.activeSavedSearchId;
-    const el = parent.createDiv({
-      cls: "memoria-nav-item" + (isActive ? " active" : ""),
-    });
-    const iconEl = el.createDiv({ cls: "memoria-nav-icon" });
-    setIcon(iconEl, icon);
-    el.createSpan({ cls: "memoria-nav-text", text });
-    if (count !== undefined) {
-      el.createSpan({ cls: "memoria-nav-count", text: String(count) });
-    }
-    el.addEventListener("click", () => {
+    this.renderSidebarNavRow(parent, icon, text, () => {
       this.filter.preset = key;
       this.filter.tag = null;
       this.filter.year = null;
@@ -3564,6 +3550,31 @@ export class MemoriaView extends ItemView {
       if (key === "random") this.filter.randomSeed = Date.now();
       this.pageLimit = this.getInitialPageLimit();
       this.renderAll();
+    }, count, isActive);
+  }
+
+  private renderSidebarNavRow(
+    parent: HTMLElement,
+    icon: string,
+    text: string,
+    activate: () => void,
+    count?: number,
+    active = false
+  ): void {
+    const el = parent.createDiv({
+      cls: "memoria-nav-item" + (active ? " active" : ""),
+      attr: { role: "button", tabindex: "0" },
+    });
+    if (active) el.setAttribute("aria-current", "true");
+    setIcon(el.createDiv({ cls: "memoria-nav-icon" }), icon);
+    el.createSpan({ cls: "memoria-nav-text", text });
+    if (count !== undefined) el.createSpan({ cls: "memoria-nav-count", text: String(count) });
+    el.addEventListener("click", activate);
+    el.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        activate();
+      }
     });
   }
 
@@ -6091,7 +6102,7 @@ export class MemoriaView extends ItemView {
     const WIDTH = 640;
     const PAD_X = 48;
     const poster = FEATURED_IMAGE_THEME_IDS.some((theme) => theme === themeId);
-    const PAD_TOP = poster ? 44 : 56;
+    const PAD_TOP = poster ? 54 : 56;
     const PAD_BOTTOM = 40;
     const P = IMAGE_PALETTES[themeId] ?? IMAGE_PALETTES.paper;
     const bg = P.bg;
@@ -6121,8 +6132,8 @@ export class MemoriaView extends ItemView {
         .replace(/'/g, "&apos;");
 
     // ========== 正文按宽度换行 ==========
-    const FONT_SIZE = poster ? 20 : 16;
-    const LINE_HEIGHT = poster ? 33 : 28;
+    const FONT_SIZE = poster ? 18 : 16;
+    const LINE_HEIGHT = poster ? 30 : 28;
     const textWidth = WIDTH - PAD_X * 2;
 
     // 估算每个字符的宽度（px）：CJK 全角约 1em，ASCII 约 0.55em
@@ -6132,6 +6143,7 @@ export class MemoriaView extends ItemView {
       if (
         (code >= 0x4e00 && code <= 0x9fff) ||
         (code >= 0x3400 && code <= 0x4dbf) ||
+        (code >= 0x3000 && code <= 0x303f) ||
         (code >= 0x3040 && code <= 0x30ff) ||
         (code >= 0xac00 && code <= 0xd7af) ||
         (code >= 0xff00 && code <= 0xffef) ||
@@ -6320,7 +6332,7 @@ export class MemoriaView extends ItemView {
         if (m) {
           const level = m[1].length;
           // 逐级递减：H1 22 → H2 19 → H3 17 → H4 16 → H5 15 → H6 14
-          const sizes = poster ? [0, 32, 26, 23, 21, 20, 19] : [0, 22, 19, 17, 16, 15, 14];
+          const sizes = poster ? [0, 29, 24, 21, 19, 18, 17] : [0, 22, 19, 17, 16, 15, 14];
           const kindMap: Record<number, BlockKind> = {
             1: "h1",
             2: "h2",
@@ -6407,54 +6419,11 @@ export class MemoriaView extends ItemView {
       return blocks;
     };
 
-    // 把一个 Block 按可用宽度拆成多个视觉行。
-    // 输出是 Array<Array<InlineSpan>>，每个子数组就是一行要绘制的 span 序列
-    const wrapBlock = (
-      block: Block,
-      maxW: number
-    ): InlineSpan[][] => {
-      const out: InlineSpan[][] = [];
-      let line: InlineSpan[] = [];
-      let w = 0;
-
-      const spanWidth = (ch: string, span: InlineSpan): number => {
+    const wrapBlock = (block: Block, maxW: number): InlineSpan[][] =>
+      wrapImageSpans(block.spans, maxW, (ch, span) => {
         const scale = (block.fontSize / FONT_SIZE) * (span.bold || block.bold ? 1.05 : 1);
         return charWidth(ch, scale);
-      };
-
-      // 把一个 span 里的字符逐个试着加到 line 里，超宽就换行
-      const pushSpan = (span: InlineSpan) => {
-        if (span.text === "") {
-          if (line.length === 0) line.push({ text: "" });
-          return;
-        }
-        let buf = "";
-        for (const ch of span.text) {
-          const cw = spanWidth(ch, span);
-          if (w + cw > maxW && (line.length > 0 || buf.length > 0)) {
-            // flush buf to line, then break line
-            if (buf) {
-              line.push({ ...span, text: buf });
-              buf = "";
-            }
-            if (line.length === 0) line.push({ text: "" });
-            out.push(line);
-            line = [];
-            w = 0;
-          }
-          buf += ch;
-          w += cw;
-        }
-        if (buf) line.push({ ...span, text: buf });
-      };
-
-      for (const s of block.spans) pushSpan(s);
-      if (line.length > 0 || out.length === 0) {
-        if (line.length === 0) line.push({ text: "" });
-        out.push(line);
-      }
-      return out;
-    };
+      });
 
     // 解析整篇 + 铺开每个 block 的所有视觉行
     type VisualLine = {
@@ -6533,7 +6502,7 @@ export class MemoriaView extends ItemView {
 
     // ========== 计算总高度 ==========
     const quoteH = 32;           // 装饰引号占高
-    const quoteGap = 8;
+    const quoteGap = poster ? 18 : 8;
     // 每个视觉行的高度：hr 用 20；标题按 fontSize * 1.6；代码行 20；其他用 LINE_HEIGHT
     const visualLineHeight = (vl: VisualLine): number => {
       if (vl.block.kind === "hr") return 20;
