@@ -53,6 +53,7 @@ import {
 import { filterMemosByArchive } from "./archive";
 import { FEATURED_IMAGE_THEME_IDS, IMAGE_PALETTES, IMAGE_THEME_IDS, imageRasterScale, resolveImageTheme } from "./image-themes";
 import { wrapImageSpans } from "./image-wrap";
+import { getMobileControls } from "./mobile-fullscreen";
 import { androidImageOpener, androidPicturesWriter, canShareImage, nativeImageSharer, saveMobileImage } from "./image-save";
 
 interface Filter {
@@ -107,7 +108,7 @@ interface SearchBuilderCondition {
 
 export class MemoriaView extends ItemView {
   private workspaceLeafEl: HTMLElement | null = null;
-  /** 移动端把现有 topbar 挂进 Obsidian 原生 view-header 时使用。 */
+  /** 移动端 topbar 的外层容器。 */
   private mobileHeaderEl: HTMLElement | null = null;
   private mobileTopbarEl: HTMLElement | null = null;
   private mobileSearchTriggerEl: HTMLElement | null = null;
@@ -574,7 +575,7 @@ export class MemoriaView extends ItemView {
   }
 
   /**
-   * 移动端使用 Obsidian 自带的 view-header 作为唯一顶部栏。
+   * 手机全屏时使用插件自己的顶部栏，其余窄屏复用 Obsidian 的 view-header。
    *
    * 这里移动的是已经绑定好事件的现有 topbar，而不是重新创建一套按钮，
    * 因此桌面端和移动端始终共享同一份搜索、导出、年度全景和数据报告逻辑。
@@ -589,21 +590,28 @@ export class MemoriaView extends ItemView {
       return;
     }
 
-    const topbar = this.contentEl.querySelector<HTMLElement>(
+    const topbar = this.mobileTopbarEl ?? this.contentEl.querySelector<HTMLElement>(
       ".memoria-topbar"
     );
-    const viewHeader =
-      this.workspaceLeafEl?.querySelector<HTMLElement>(".view-header") ??
-      this.containerEl.querySelector<HTMLElement>(".view-header");
-    if (!topbar || !viewHeader) return;
+    if (!topbar) return;
 
+    const usePhoneHeader = Platform.isPhone && !!getMobileControls(this.app) &&
+      !this.contentEl.ownerDocument.body.classList.contains("has-native-bar");
     if (
       this.mobileTopbarEl === topbar &&
-      topbar.parentElement === viewHeader
+      topbar.parentElement === this.mobileHeaderEl &&
+      this.mobileHeaderEl?.hasClass("memoria-phone-header") === usePhoneHeader
     ) {
       return;
     }
 
+    this.restoreMobileHeader();
+    const viewHeader = usePhoneHeader
+      ? this.containerEl.createDiv({ cls: "memoria-phone-header", prepend: true })
+      : this.containerEl.querySelector<HTMLElement>(":scope > .view-header");
+    if (!viewHeader) return;
+
+    this.containerEl.toggleClass("memoria-has-phone-header", usePhoneHeader);
     this.mobileHeaderEl = viewHeader;
     this.mobileTopbarEl = topbar;
     viewHeader.addClass("memoria-mobile-header-enabled");
@@ -671,6 +679,10 @@ export class MemoriaView extends ItemView {
     topbar?.removeClass("memoria-mobile-topbar");
     topbar?.removeClass("memoria-mobile-search-open");
     this.mobileHeaderEl?.removeClass("memoria-mobile-header-enabled");
+    if (this.mobileHeaderEl?.hasClass("memoria-phone-header")) {
+      this.mobileHeaderEl.remove();
+    }
+    this.containerEl.removeClass("memoria-has-phone-header");
     this.mobileHeaderEl = null;
     this.mobileTopbarEl = null;
     this.mobileSearchOpen = false;
@@ -2416,6 +2428,15 @@ export class MemoriaView extends ItemView {
       this.overviewMode = this.settings.defaultOverviewMode || "heatmap";
     }
     this.sidebarEl.empty();
+    const mobileControls = Platform.isPhone ? getMobileControls(this.app) : null;
+    if (mobileControls && this.mobileHeaderEl?.hasClass("memoria-phone-header")) {
+      this.renderSidebarNavRow(this.sidebarEl, "panels-top-left", t("toolbar.switchTabs"), () => {
+        this.toggleSidebar(false);
+        void Promise.resolve(mobileControls.tabs.show()).catch((err: unknown) => {
+          console.error("[Memoria] Failed to open the mobile tab switcher:", err);
+        });
+      });
+    }
     const allMemos = this.store.getAll();
     const memos = filterMemosByArchive(
       allMemos,

@@ -27,6 +27,7 @@ import { StatsView } from "./stats";
 import { YearPanoramaView } from "./year-panorama";
 import { initLocale, t } from "./i18n";
 import { normalizeArchivedMemoKeys } from "./archive";
+import { getMobileControls, MobileFullscreen } from "./mobile-fullscreen";
 
 export default class MemoriaPlugin extends Plugin {
   settings!: MemoriaSettings;
@@ -140,6 +141,7 @@ export default class MemoriaPlugin extends Plugin {
     );
 
     this.addSettingTab(new MemoriaSettingTab(this.app, this));
+    if (Platform.isMobile) this.registerMobileFullscreen();
 
     this.app.workspace.onLayoutReady(() => {
       if (!this.settings.openOnStartup) return;
@@ -151,6 +153,44 @@ export default class MemoriaPlugin extends Plugin {
 
   onunload(): void {
     // 由 Obsidian 自动清理视图
+  }
+
+  private registerMobileFullscreen(): void {
+    const controls = getMobileControls(this.app);
+    if (!controls) return;
+
+    const workspace = this.app.workspace;
+    const body = workspace.containerEl.ownerDocument.body;
+    const fullscreen = new MobileFullscreen(body, controls.navbar);
+    const refresh = () => {
+      const classes = workspace.containerEl.classList;
+      const inSidebar = classes.contains("is-primary-sidedock-open") ||
+        classes.contains("is-secondary-sidedock-open");
+      const current = workspace.getMostRecentLeaf(workspace.rootSplit);
+      fullscreen.update(
+        Platform.isPhone && !inSidebar &&
+        !body.classList.contains("has-native-bar") &&
+        current?.view instanceof MemoriaView
+      );
+    };
+
+    // Obsidian can restore the bars on focus, keyboard and scroll changes.
+    const observer = new MutationObserver(refresh);
+    for (const el of [body, workspace.containerEl]) {
+      observer.observe(el, { attributes: true, attributeFilter: ["class"] });
+    }
+    this.registerEvent(workspace.on("active-leaf-change", refresh));
+    this.registerEvent(workspace.on("layout-change", refresh));
+    this.registerEvent(workspace.on("resize", refresh));
+    let registered = true;
+    this.register(() => {
+      registered = false;
+      observer.disconnect();
+      fullscreen.update(false);
+    });
+    workspace.onLayoutReady(() => {
+      if (registered) refresh();
+    });
   }
 
   async loadSettings(): Promise<void> {

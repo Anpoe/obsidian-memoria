@@ -5295,11 +5295,29 @@
 /* ================================================================
  * 移动端原生顶部栏适配
  *
- * Memoria 的桌面 topbar 在窄屏 / 真移动端被移动到 Obsidian 原生
- * .view-header 内。原生左右两侧的面板入口和更多菜单继续由 Obsidian
- * 管理，中间这组按钮复用插件自己的交互逻辑。
+ * 手机全屏时用独立容器放置 topbar，Obsidian 原生界面只识别自己的 header。
+ * 其余窄屏仍复用 Obsidian 的 .view-header。
  * ================================================================ */
-.view-header.memoria-mobile-header-enabled {
+.memoria-has-phone-header > .view-header {
+  display: none !important;
+}
+
+body.is-phone.memoria-mobile-fullscreen:not(.has-native-chrome) .mobile-navbar {
+  display: none !important;
+}
+
+body.is-phone.memoria-mobile-fullscreen .memoria-root {
+  --memoria-phone-safe-bottom: max(
+    var(--safe-area-inset-bottom, 0px),
+    env(safe-area-inset-bottom, 0px)
+  );
+}
+
+.memoria-phone-header {
+  background: var(--background-primary);
+}
+
+.memoria-mobile-header-enabled {
   position: relative;
   /* 保留 Obsidian 手机端的状态栏安全区。之前把 padding 清零后，
    * 系统时间、信号和电量会直接压到插件按钮上。 */
@@ -5329,7 +5347,7 @@
   display: none !important;
 }
 
-.view-header.memoria-mobile-header-enabled > .memoria-mobile-topbar {
+.memoria-mobile-header-enabled > .memoria-mobile-topbar {
   position: absolute;
   /* 原生左右入口会被隐藏，插件自己的按钮可以使用整行宽度。 */
   inset: var(--memoria-mobile-safe-top) 12px 0 12px;
@@ -5348,7 +5366,7 @@
   overflow: visible;
 }
 
-.view-header.memoria-mobile-header-enabled
+.memoria-mobile-header-enabled
   > .memoria-mobile-topbar
   > * {
   min-width: 0;
@@ -5451,7 +5469,7 @@
 /* topbar 被移到 .view-header 后不再是 .memoria-root 的后代，原来的按钮重置
  * 选择器不会命中；不重置的话 Obsidian 主题会给每个图标套上灰色圆形背景，
  * 也会把按钮的最小尺寸撑大。 */
-.view-header.memoria-mobile-header-enabled
+.memoria-mobile-header-enabled
   button.memoria-icon-btn {
   min-width: 0 !important;
   min-height: 0 !important;
@@ -5463,11 +5481,11 @@
   line-height: 1;
 }
 
-.view-header.memoria-mobile-header-enabled
+.memoria-mobile-header-enabled
   button.memoria-icon-btn:hover,
-.view-header.memoria-mobile-header-enabled
+.memoria-mobile-header-enabled
   button.memoria-icon-btn:focus-visible,
-.view-header.memoria-mobile-header-enabled
+.memoria-mobile-header-enabled
   button.memoria-icon-btn:active {
   background: transparent !important;
   color: var(--interactive-accent);
@@ -5520,13 +5538,13 @@
 
 /* 输入框已离开 .memoria-root；补上插件原本在 root 内的表单重置，避免
  * Obsidian 原生 input 的矩形边框、内阴影和默认 padding 造成“截断”。 */
-.view-header.memoria-mobile-header-enabled
+.memoria-mobile-header-enabled
   input.memoria-search,
-.view-header.memoria-mobile-header-enabled
+.memoria-mobile-header-enabled
   input.memoria-search:hover,
-.view-header.memoria-mobile-header-enabled
+.memoria-mobile-header-enabled
   input.memoria-search:focus,
-.view-header.memoria-mobile-header-enabled
+.memoria-mobile-header-enabled
   input.memoria-search:active {
   box-sizing: border-box;
   min-width: 0;
@@ -5566,7 +5584,7 @@
 
 /* 超窄设备上优先保留按钮的可点击面积；品牌文字让出一点空间。 */
 @media (max-width: 380px) {
-  .view-header.memoria-mobile-header-enabled > .memoria-mobile-topbar {
+  .memoria-mobile-header-enabled > .memoria-mobile-topbar {
     /* 只缩小左右边距，不能把系统状态栏安全区重置为 0。 */
     inset: var(--memoria-mobile-safe-top) 8px 0 8px;
     padding-inline: 2px;
@@ -5600,6 +5618,23 @@
 @media (max-width: 680px), (hover: none) and (pointer: coarse) {
   .memoria-list {
     padding: 10px 12px calc(64px + env(safe-area-inset-bottom, 0px));
+  }
+
+  body.is-phone.memoria-mobile-fullscreen .memoria-root.memoria-input-fab-mode .memoria-fab {
+    bottom: calc(16px + var(--memoria-phone-safe-bottom));
+    right: calc(20px + var(--safe-area-inset-right, 0px));
+  }
+
+  body.is-phone.memoria-mobile-fullscreen .memoria-root.memoria-input-fab-mode .memoria-list {
+    padding-bottom: calc(80px + var(--memoria-phone-safe-bottom));
+  }
+
+  body.is-phone.memoria-mobile-fullscreen .memoria-root:not(.memoria-input-fab-mode) .memoria-list {
+    padding-bottom: 12px;
+  }
+
+  body.is-phone.memoria-mobile-fullscreen .memoria-root:not(.memoria-input-fab-mode) .memoria-input-card {
+    margin-bottom: calc(8px + var(--memoria-phone-safe-bottom));
   }
 
   .memoria-list-meta {
